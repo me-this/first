@@ -1,104 +1,78 @@
-name: Windows RDP via Bore
-
-on:
-  workflow_dispatch:
-
-jobs:
-  rdp:
-    runs-on: windows-latest
-    timeout-minutes: 360
-
-    steps:
-      - name: Enable RDP
-        shell: powershell
-        run: |
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0
-          net user runneradmin "${{ secrets.RDP_PASSWORD }}"
-          Write-Host "RDP enabled"
-
-      - name: Enable Dark Mode
-        shell: powershell
-        run: |
-          $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-          Set-ItemProperty -Path $regPath -Name "AppsUseLightTheme" -Value 0 -Type Dword -Force
-          Set-ItemProperty -Path $regPath -Name "SystemUsesLightTheme" -Value 0 -Type Dword -Force
-          Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-          Start-Process explorer.exe
-          Start-Sleep -Seconds 3
-
-      - name: Download Bore
-        shell: powershell
-        run: |
-          Invoke-WebRequest -Uri "https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip" -OutFile "$env:TEMP\bore.zip"
-          Expand-Archive "$env:TEMP\bore.zip" -DestinationPath "C:\bore"
-          Add-MpPreference -ExclusionPath "C:\bore"
-          Write-Host "Bore ready"
 
       - name: Start Bore Tunnel (Scheduled Task)
         shell: powershell
         run: |
           $borePath = "C:\bore\bore.exe"
           $logFile = "C:\bore_out.txt"
-
-          # Wrapper batch file so we can redirect output
           $wrapper = "C:\bore\run_bore.bat"
-          "@echo off`r`n$borePath local 3389 --to bore.pub > $logFile 2>&1" | Out-File -Encoding ASCII $wrapper
 
-          # Register a scheduled task that runs independently of this step's process tree
-          $action = New-ScheduledTaskAction -Execute $wrapper
-          $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-          $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 6)
-          Register-ScheduledTask -TaskName "BoreTunnel" -Action $action -Principal $principal -Settings $settings -Force
+          # Confirm RDP is actually listening
+          $rdp = Test-NetConnection 127.0.0.1 -Port 3389
+          if (-not $rdp.TcpTestSucceeded) {
+            throw "RDP is not listening on localhost:3389"
+          }
+
+          # Create Bore launcher
+          "@echo off`r`ncd /d C:\bore`r`n`"$borePath`" local 3389 --to bore.pub > `"$logFile`" 2>&1" |
+            Out-File -Encoding ASCII $wrapper
+
+          Remove-Item $logFile -Force -ErrorAction SilentlyContinue
+
+          # IMPORTANT: execute BAT through cmd.exe
+          $action = New-ScheduledTaskAction `
+            -Execute "$env:SystemRoot\System32\cmd.exe" `
+            -Argument '/c "C:\bore\run_bore.bat"' `
+            -WorkingDirectory "C:\bore"
+
+          $principal = New-ScheduledTaskPrincipal `
+            -UserId "SYSTEM" `
+            -LogonType ServiceAccount `
+            -RunLevel Highest
+
+          $settings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit (New-TimeSpan -Hours 6)
+
+          Register-ScheduledTask `
+            -TaskName "BoreTunnel" `
+            -Action $action `
+            -Principal $principal `
+            -Settings $settings `
+            -Force
 
           Start-ScheduledTask -TaskName "BoreTunnel"
 
-          # Wait for port to appear in log
-          $wait = 0
-          while ($wait -lt 60) {
-            Start-Sleep -Seconds 3
-            $wait += 3
+          # Wait for successful tunnel registration
+          $port = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+
             if (Test-Path $logFile) {
-              $content = Get-Content $logFile -Raw
-              if ("$content" -match "listening at bore\.pub:(\d+)") {
+              $content = Get-Content $logFile -Raw -ErrorAction SilentlyContinue
+
+              if ("$content" -match 'listening at bore\.pub:(\d+)') {
                 $port = $Matches[1]
-                Write-Host "==========================================="
-                Write-Host "RDP HOST:  bore.pub:$port"
-                Write-Host "USERNAME:  runneradmin"
-                Write-Host "PASSWORD:  (your RDP_PASSWORD secret)"
-                Write-Host "==========================================="
                 break
               }
             }
-          }
 
-      - name: Keep Alive (5h 45m)
-        shell: powershell
-        run: |
-          $logFile = "C:\bore_out.txt"
-          $startTime = Get-Date
-          $maxRunTime = $startTime.AddMinutes(345)
-          $counter = 0
-
-          while ((Get-Date) -lt $maxRunTime) {
-            $counter++
-            $elapsed = (Get-Date) - $startTime
-
-            $task = Get-ScheduledTask -TaskName "BoreTunnel" -ErrorAction SilentlyContinue
-            $state = if ($task) { $task.State } else { "MISSING" }
-
-            if ($state -ne "Running") {
-              Write-Host "Bore task not running (state: $state) - restarting..."
-              Clear-Content $logFile -ErrorAction SilentlyContinue
-              Start-ScheduledTask -TaskName "BoreTunnel"
-              Start-Sleep -Seconds 10
-              $content = Get-Content $logFile -Raw -ErrorAction SilentlyContinue
-              if ("$content" -match "listening at bore\.pub:(\d+)") {
-                Write-Host "New RDP HOST: bore.pub:$($Matches[1])"
-              }
+            $task = Get-ScheduledTask -TaskName "BoreTunnel"
+            if ($task.State -ne "Running") {
+              break
             }
-
-            Write-Host "Alive | Bore=$state | Elapsed: $($elapsed.ToString('hh\:mm\:ss')) | Tick #$counter"
-            Start-Sleep -Seconds 300
           }
+
+          if (-not $port) {
+            Write-Host "========== BORE STARTUP FAILED =========="
+            Get-Content $logFile -ErrorAction SilentlyContinue
+            Get-ScheduledTaskInfo -TaskName "BoreTunnel" | Format-List *
+            throw "Bore failed to establish a tunnel. See diagnostic output above."
+          }
+
+          Write-Host "==========================================="
+          Write-Host "RDP HOST: bore.pub:$port"
+          Write-Host "USERNAME: runneradmin"
+          Write-Host "PASSWORD: GitHub RDP_PASSWORD secret"
+          Write-Host "==========================================="
