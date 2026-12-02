@@ -1,7 +1,6 @@
-
-      - name: Start Bore Tunnel (Scheduled Task)
-        shell: powershell
-        run: |
+- name: Start Bore Tunnel (Scheduled Task)
+shell: powershell
+run: |
           $borePath = "C:\bore\bore.exe"
           $logFile = "C:\bore_out.txt"
           $wrapper = "C:\bore\run_bore.bat"
